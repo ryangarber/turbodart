@@ -2,7 +2,7 @@ name: turbodart
 description: >-
   A workspace task runner for Dart pub workspaces, modeled on Turborepo: run
   scripts across packages in dependency order and cache their results.
-version: 0.1.0
+version: 0.1.1
 topics: [workspace, monorepo, build, cache, cli]
 
 environment:
