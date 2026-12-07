@@ -109,6 +109,62 @@ void main() {
     expect(out, contains('app:test: testing'));
   });
 
+  test(
+    'task concurrency overrides are independent of the shared limit',
+    () async {
+      final workspace = standardWorkspace(
+        tasks: '''
+    serial:
+      run: echo finished
+      cache: false
+      concurrency: 1
+    parallel:
+      run: echo finished
+      cache: false
+      concurrency: 3
+    check:
+      run: echo finished
+      cache: false
+    lint:
+      run: echo finished
+      cache: false
+''',
+      );
+      final (code, out) = await workspace.run([
+        'serial',
+        'parallel',
+        'app#check',
+        'core#lint',
+        'tool#check',
+        '--concurrency=2',
+      ]);
+      expect(code, 0, reason: out);
+
+      // The runner announces each launch before starting its command.
+      final events = RegExp(
+        r'^\w+:(\w+): (cache bypass, executing|finished)',
+        multiLine: true,
+      ).allMatches(out);
+      expect(
+        events
+            .takeWhile((event) => event[2] != 'finished')
+            .map((event) => event[1]),
+        ['serial', 'parallel', 'parallel', 'parallel', 'check', 'lint'],
+      );
+
+      final running = {'serial': 0, 'parallel': 0, 'default': 0};
+      const limits = {'serial': 1, 'parallel': 3, 'default': 2};
+      for (final event in events) {
+        final task = event[1]!;
+        final group = running.containsKey(task) ? task : 'default';
+        final change = event[2] == 'finished' ? -1 : 1;
+        final count = running.update(group, (value) => value + change);
+        expect(count, inInclusiveRange(0, limits[group]!), reason: out);
+      }
+      expect(running.values, everyElement(0));
+    },
+  );
+
   test('passes arguments after -- to the tasks asked for', () async {
     final (code, out) = await fixture.run(['test', '-F', 'app', '--', 'hello']);
     expect(code, 0, reason: out);

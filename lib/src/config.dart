@@ -75,6 +75,9 @@ class TaskDef {
     this.cache,
     this.hashDependencies,
     this.outputLogs,
+    this.concurrency,
+    this.persistent,
+    this.interruptible,
   });
 
   /// Shell commands, run in order in the package's directory.
@@ -101,6 +104,15 @@ class TaskDef {
 
   final OutputLogs? outputLogs;
 
+  /// How many instances of this task can run at once across packages.
+  final int? concurrency;
+
+  /// Whether the task is long-running.
+  final bool? persistent;
+
+  /// Whether watch can restart a persistent task.
+  final bool? interruptible;
+
   static const _keys = {
     'run',
     'dependsOn',
@@ -110,6 +122,9 @@ class TaskDef {
     'cache',
     'hashDependencies',
     'outputLogs',
+    'concurrency',
+    'persistent',
+    'interruptible',
   };
 
   /// [other]'s fields, falling back to this one's.
@@ -122,6 +137,9 @@ class TaskDef {
     cache: other.cache ?? cache,
     hashDependencies: other.hashDependencies ?? hashDependencies,
     outputLogs: other.outputLogs ?? outputLogs,
+    concurrency: other.concurrency ?? concurrency,
+    persistent: other.persistent ?? persistent,
+    interruptible: other.interruptible ?? interruptible,
   );
 
   /// Parses a task: a command, a list of commands, or a map of fields.
@@ -162,6 +180,15 @@ class TaskDef {
         final String v => OutputLogs.parse(v, '$where.outputLogs'),
         _ => throw ConfigException('$where.outputLogs: expected a string.'),
       },
+      concurrency: switch (raw['concurrency']) {
+        null => null,
+        final int value when value > 0 => value,
+        _ => throw ConfigException(
+          '$where.concurrency: expected a positive integer.',
+        ),
+      },
+      persistent: _optBool(raw['persistent'], '$where.persistent'),
+      interruptible: _optBool(raw['interruptible'], '$where.interruptible'),
     );
   }
 
@@ -190,9 +217,13 @@ class ResolvedTask {
       inputs = def.inputs ?? const [defaultInputsToken],
       outputs = def.outputs ?? const [],
       env = def.env ?? const [],
-      cache = def.cache ?? true,
+      // A persistent task never finishes, so there's no result to save.
+      cache = !(def.persistent ?? false) && (def.cache ?? true),
       hashDependencies = def.hashDependencies ?? true,
-      outputLogs = def.outputLogs;
+      outputLogs = def.outputLogs,
+      concurrency = def.concurrency,
+      persistent = def.persistent ?? false,
+      interruptible = def.interruptible ?? false;
 
   final List<String> run;
   final List<String> dependsOn;
@@ -202,6 +233,14 @@ class ResolvedTask {
   final bool cache;
   final bool hashDependencies;
   final OutputLogs? outputLogs;
+
+  final int? concurrency;
+
+  /// Whether the task is long-running: nothing can depend on it.
+  final bool persistent;
+
+  /// Whether watch restarts the task, if persistent, after changes.
+  final bool interruptible;
 
   /// Whether the task only groups its dependencies.
   bool get isNoop => run.isEmpty;
@@ -216,6 +255,7 @@ class RootConfig {
     this.globalInputs = defaultGlobalInputs,
     this.globalEnv = const [],
     this.cacheEntries = 5,
+    this.watchUsingTaskInputs = false,
     this.tasks = const {},
     this.packageTasks = const {},
   });
@@ -229,13 +269,22 @@ class RootConfig {
   /// How many results are kept per package and task.
   final int cacheEntries;
 
+  /// Whether watch reruns use task input globs.
+  final bool watchUsingTaskInputs;
+
   /// Tasks for every package.
   final TaskTable tasks;
 
   /// `package#task` entries, by package (`//` for the root).
   final Map<String, TaskTable> packageTasks;
 
-  static const _keys = {'globalInputs', 'globalEnv', 'cacheEntries', 'tasks'};
+  static const _keys = {
+    'globalInputs',
+    'globalEnv',
+    'cacheEntries',
+    'tasks',
+    'futureFlags',
+  };
 
   static RootConfig parse(Object? raw, String where) {
     if (raw == null) return RootConfig();
@@ -253,6 +302,15 @@ class RootConfig {
         '$where.cacheEntries: expected a positive integer.',
       );
     }
+    final flags = raw['futureFlags'] ?? const {};
+    if (flags is! Map) {
+      throw ConfigException('$where.futureFlags: expected a map.');
+    }
+    for (final key in flags.keys) {
+      if (key != 'watchUsingTaskInputs') {
+        throw ConfigException('$where.futureFlags: unknown key "$key".');
+      }
+    }
     final packageTasks = <String, TaskTable>{};
     final tasks = parseTasks(
       raw['tasks'],
@@ -267,6 +325,12 @@ class RootConfig {
       cacheEntries: cacheEntries,
       tasks: tasks,
       packageTasks: packageTasks,
+      watchUsingTaskInputs:
+          _optBool(
+            flags['watchUsingTaskInputs'],
+            '$where.futureFlags.watchUsingTaskInputs',
+          ) ??
+          false,
     );
   }
 }

@@ -109,15 +109,21 @@ void main() {
     test:
       run: dart test
       env: [A]
+      concurrency: 3
     core#test:
       env: [B]
+      concurrency: 2
+    tool#test:
+      concurrency: 2
     "//#test": false
 ''',
         extra: {
           'packages/core/pubspec.yaml': pubspec(
             'core',
             dependencies: ['util'],
-            turbodart: '  tasks:\n    test:\n      outputs: [coverage/**]',
+            turbodart:
+                '  tasks:\n    test:\n      outputs: [coverage/**]'
+                '\n      concurrency: 1',
           ),
           'packages/util/pubspec.yaml': pubspec(
             'util',
@@ -131,13 +137,36 @@ void main() {
       expect(core.run, ['dart test']);
       expect(core.env, ['B']);
       expect(core.outputs, ['coverage/**']);
+      expect(core.concurrency, 1);
       expect(ws.taskFor(ws.lookup('app')!, 'test')!.env, ['A']);
+      expect(ws.taskFor(ws.lookup('app')!, 'test')!.concurrency, 3);
+      expect(ws.taskFor(ws.lookup('tool')!, 'test')!.concurrency, 2);
       expect(ws.taskFor(ws.lookup('util')!, 'test'), isNull);
       expect(ws.taskFor(ws.root, 'test'), isNull);
       expect(ws.taskFor(ws.lookup('util')!, 'gen')!.run, [
         'dart run tool/gen.dart',
       ]);
       expect(ws.taskFor(ws.lookup('app')!, 'gen'), isNull);
+    });
+
+    test('rejects invalid concurrency limits with their location', () {
+      for (final value in ['0', '-1', '1.5', 'true', '"2"']) {
+        final fixture = standardWorkspace(
+          tasks: '    test:\n      concurrency: $value\n',
+        );
+        expect(
+          fixture.load,
+          throwsA(
+            isA<ConfigException>().having(
+              (e) => e.message,
+              'message',
+              contains(
+                'turbodart.tasks.test.concurrency: expected a positive integer',
+              ),
+            ),
+          ),
+        );
+      }
     });
 
     test('rejects unknown keys with their location', () {

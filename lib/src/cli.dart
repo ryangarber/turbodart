@@ -12,10 +12,12 @@ import 'filter.dart';
 import 'runner.dart';
 import 'task_graph.dart';
 import 'version.dart';
+import 'watch.dart';
 import 'workspace.dart';
 
 const _commands = {
   'run': 'Run tasks across the workspace.',
+  'watch': 'Run tasks, and run them again when files change.',
   'ls': 'List the workspace\'s packages and their tasks.',
   'clean': 'Delete the .turbodart cache of each package.',
 };
@@ -59,37 +61,55 @@ ArgParser _runParser() {
       'cache',
       defaultsTo: true,
       help: 'Save results to the cache (--no-cache doesn\'t).',
-    )
-    ..addOption(
-      'concurrency',
-      defaultsTo: '10',
-      valueHelp: 'n|n%',
-      help: 'How many tasks run at once, or a percentage of CPUs.',
-    )
-    ..addFlag(
-      'continue',
-      negatable: false,
-      help: 'Keep running tasks that don\'t depend on a failed one.',
-    )
-    ..addOption(
-      'output-logs',
-      allowed: OutputLogs.values.map((m) => m.value),
-      help: 'How much task output to show; overrides each task\'s outputLogs.',
-    )
-    ..addOption(
-      'log-prefix',
-      allowed: ['prefix', 'none'],
-      defaultsTo: 'prefix',
-      help: 'Prefix each line with package:task.',
-    )
+    );
+  _addExecution(parser);
+  return parser
     ..addFlag(
       'dry-run',
       negatable: false,
       help: 'Show what would run, with hashes and cache status.',
     )
     ..addFlag('json', negatable: false, help: 'With --dry-run, print JSON.');
-  return parser;
 }
+
+ArgParser _watchParser() {
+  final parser = ArgParser()
+    ..addFlag('help', abbr: 'h', negatable: false, help: 'Show usage.');
+  _addFilter(parser);
+  _addExecution(parser);
+  return parser..addFlag(
+    'experimental-write-cache',
+    negatable: false,
+    help: 'Use and save cached results, which watch otherwise doesn\'t.',
+  );
+}
+
+/// The options `run` and `watch` share.
+void _addExecution(ArgParser parser) => parser
+  ..addOption(
+    'concurrency',
+    defaultsTo: '10',
+    valueHelp: 'n|n%',
+    help:
+        'How many tasks without an override run at once, '
+        'or a percentage of CPUs.',
+  )
+  ..addFlag(
+    'continue',
+    negatable: false,
+    help: 'Keep running tasks that don\'t depend on a failed one.',
+  )
+  ..addOption(
+    'output-logs',
+    allowed: OutputLogs.values.map((m) => m.value),
+    help: 'How much task output to show; overrides each task\'s outputLogs.',
+  )
+  ..addOption(
+    'log-prefix',
+    allowed: ['prefix', 'none'],
+    defaultsTo: 'prefix',
+    help: 'Prefix each line with package:task.',
+  );
 
 ArgParser _lsParser() {
   final parser = ArgParser()
@@ -143,6 +163,7 @@ Future<int> runTurbodart(
   final command = rest.first;
   final parser = switch (command) {
     'run' => _runParser(),
+    'watch' => _watchParser(),
     'ls' => _lsParser(),
     _ => _cleanParser(),
   };
@@ -164,13 +185,22 @@ Future<int> runTurbodart(
       ),
     );
     final workspace = Workspace.load(dir);
-    final packages = _selectPackages(
-      workspace,
-      results['filter'] as List<String>,
-      dir,
-    );
+    final filters = results['filter'] as List<String>;
+    if (command == 'watch' &&
+        filters.any((filter) => Selector.parse(filter).gitRange != null)) {
+      throw UsageException('watch doesn\'t support git ranges in --filter.');
+    }
+    final packages = _selectPackages(workspace, filters, dir);
     return switch (command) {
       'run' => await _run(workspace, packages, results, passed, console),
+      'watch' => await _watch(
+        workspace,
+        packages,
+        dir,
+        results,
+        passed,
+        console,
+      ),
       'ls' => _ls(workspace, packages, results, console),
       _ => _clean(packages, console),
     };
@@ -232,26 +262,18 @@ Future<int> _run(
 ) async {
   final tasks = results.rest;
   if (tasks.isEmpty) {
-    throw UsageException(
-      'No tasks given. Tasks: ${(workspace.taskNames.toList()..sort()).join(', ')}.',
-    );
+    throw UsageException('No tasks given. Tasks: ${_taskList(workspace)}.');
   }
   final graph = TaskGraph.build(workspace, packages: packages, tasks: tasks);
   final runner = Runner(
     workspace,
     graph,
     console: console,
-    options: RunOptions(
-      concurrency: _concurrency(results['concurrency'] as String),
+    options: _options(
+      results,
+      passed,
       force: results['force'] as bool,
       writeCache: results['cache'] as bool,
-      continueOnError: results['continue'] as bool,
-      outputLogs: switch (results['output-logs']) {
-        final String value => OutputLogs.parse(value, '--output-logs'),
-        _ => null,
-      },
-      logPrefix: results['log-prefix'] == 'prefix',
-      args: passed,
     ),
   );
 
@@ -273,6 +295,64 @@ Future<int> _run(
   _printSummary(summary, console);
   return summary.succeeded ? 0 : 1;
 }
+
+Future<int> _watch(
+  Workspace workspace,
+  List<Package> packages,
+  String dir,
+  ArgResults results,
+  List<String> passed,
+  Console console,
+) async {
+  final tasks = results.rest;
+  if (tasks.isEmpty) {
+    console.out.writeln('Tasks: ${_taskList(workspace)}.');
+    return 0;
+  }
+  final filters = results['filter'] as List<String>;
+  final cache = results['experimental-write-cache'] as bool;
+  return watchTasks(
+    workspace,
+    TaskGraph.build(workspace, packages: packages, tasks: tasks),
+    reload: () {
+      final reloaded = Workspace.load(workspace.rootDir);
+      return (
+        reloaded,
+        TaskGraph.build(
+          reloaded,
+          packages: _selectPackages(reloaded, filters, dir),
+          tasks: tasks,
+        ),
+      );
+    },
+    options: _options(results, passed, readCache: cache, writeCache: cache),
+    console: console,
+    report: (summary) => _printSummary(summary, console),
+  );
+}
+
+String _taskList(Workspace workspace) =>
+    (workspace.taskNames.toList()..sort()).join(', ');
+
+RunOptions _options(
+  ArgResults results,
+  List<String> passed, {
+  bool force = false,
+  bool readCache = true,
+  bool writeCache = true,
+}) => RunOptions(
+  concurrency: _concurrency(results['concurrency'] as String),
+  force: force,
+  readCache: readCache,
+  writeCache: writeCache,
+  continueOnError: results['continue'] as bool,
+  outputLogs: switch (results['output-logs']) {
+    final String value => OutputLogs.parse(value, '--output-logs'),
+    _ => null,
+  },
+  logPrefix: results['log-prefix'] == 'prefix',
+  args: passed,
+);
 
 int _concurrency(String value) {
   final percent = value.endsWith('%');
@@ -465,8 +545,8 @@ ${global.usage}
 Run "turbodart <command> --help" for a command's options.''';
 
 String _commandUsage(String command, ArgParser parser) => switch (command) {
-  'run' =>
-    'Usage: turbodart run <task|package#task>... [options] [-- args]\n\n'
+  'run' || 'watch' =>
+    'Usage: turbodart $command <task|package#task>... [options] [-- args]\n\n'
         '${_commands[command]} Arguments after -- are passed to the tasks '
         'asked for.\n\n${parser.usage}',
   _ =>

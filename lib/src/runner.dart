@@ -6,6 +6,7 @@ import 'cache.dart';
 import 'config.dart';
 import 'console.dart';
 import 'hasher.dart';
+import 'process_scope.dart';
 import 'task_graph.dart';
 import 'workspace.dart';
 
@@ -15,13 +16,14 @@ class RunOptions {
     this.concurrency = 10,
     this.force = false,
     this.writeCache = true,
+    this.readCache = true,
     this.continueOnError = false,
     this.outputLogs,
     this.logPrefix = true,
     this.args = const [],
   });
 
-  /// How many tasks run at once.
+  /// How many tasks without a concurrency override run at once.
   final int concurrency;
 
   /// Run tasks even when their result is cached.
@@ -29,6 +31,9 @@ class RunOptions {
 
   /// Save results to the cache.
   final bool writeCache;
+
+  /// Use cached results.
+  final bool readCache;
 
   /// Keep running tasks that don't depend on a failed one.
   final bool continueOnError;
@@ -136,31 +141,91 @@ class Runner {
     ];
   }
 
-  Future<RunSummary> run() async {
+  /// Runs the graph, or with [targets] only those tasks and whatever they
+  /// need that didn't succeed in [previous], which is updated with the
+  /// results.
+  ///
+  /// With [processes], persistent tasks are left running when this returns,
+  /// and tasks it stops are reported as skipped.
+  Future<RunSummary> run({
+    Set<TaskNode>? targets,
+    Map<TaskNode, TaskResult>? previous,
+    ProcessScope? processes,
+  }) async {
     final stopwatch = Stopwatch()..start();
+    processes?.cancelled.clear();
     final results = <TaskNode, TaskResult>{};
     final hashes = <TaskNode, String>{};
-    final pending = [...graph.nodes];
+    final needed = <TaskNode>{};
+    void include(TaskNode node) {
+      if (!needed.add(node)) return;
+      final prior = previous?[node];
+      if (prior != null &&
+          prior.succeeded &&
+          !(targets?.contains(node) ?? true)) {
+        results[node] = prior;
+        hashes[node] = prior.hash!;
+        return;
+      }
+      node.dependencies.forEach(include);
+    }
+
+    (targets ?? graph.nodes).forEach(include);
+    final pending = [
+      for (final node in graph.nodes)
+        if (needed.contains(node) && !results.containsKey(node)) node,
+    ];
+    final executed = pending.toSet();
+    // Tasks without an override share the null key.
+    final runningByTask = <String?, Set<TaskNode>>{};
     var running = 0;
     var stopped = false;
     final done = Completer<void>();
 
     void pump() {
       for (final node in [...pending]) {
-        if (running >= options.concurrency) break;
         final depResults = node.dependencies.map((d) => results[d]);
-        if (depResults.any((r) => r != null && !r.succeeded) || stopped) {
+        if (depResults.any((r) => r != null && !r.succeeded) ||
+            stopped ||
+            processes != null &&
+                (processes.closed || processes.cancelled.contains(node))) {
           pending.remove(node);
           results[node] = TaskResult(node, TaskStatus.skipped);
           continue;
         }
         if (depResults.any((r) => r == null)) continue;
+        // Persistent tasks never finish, so they don't take a slot.
+        final persistent = node.def.persistent && !node.def.isNoop;
+        if (persistent && processes != null) {
+          pending.remove(node);
+          if (!processes.started(node)) {
+            unawaited(_start(node, hashes, processes));
+          }
+          continue;
+        }
+        final limit = node.def.concurrency;
+        final active = runningByTask.putIfAbsent(
+          limit == null ? null : node.task,
+          () => <TaskNode>{},
+        );
+        if (!persistent) {
+          if (active.length >= (limit ?? options.concurrency)) continue;
+          // Package overrides can give instances of a task different limits.
+          if (limit != null &&
+              active.any((other) => active.length >= other.def.concurrency!)) {
+            continue;
+          }
+          active.add(node);
+        }
         pending.remove(node);
         running++;
-        _execute(node, hashes).then((result) {
+        _start(node, hashes, processes).then((result) {
           results[node] = result;
           if (result.hash != null) hashes[node] = result.hash!;
-          if (!result.succeeded && !options.continueOnError) stopped = true;
+          if (result.status == TaskStatus.failed && !options.continueOnError) {
+            stopped = true;
+          }
+          active.remove(node);
           running--;
           pump();
         });
@@ -172,9 +237,13 @@ class Runner {
 
     pump();
     await done.future;
+    previous?.addAll(results);
     return RunSummary([
       for (final node in graph.nodes)
-        if (!node.def.isNoop) results[node]!,
+        if (executed.contains(node) &&
+            !node.def.isNoop &&
+            results.containsKey(node))
+          results[node]!,
     ], stopwatch.elapsed);
   }
 
@@ -184,9 +253,32 @@ class Runner {
     args: node.isEntry ? options.args : const [],
   );
 
+  Future<TaskResult> _start(
+    TaskNode node,
+    Map<TaskNode, String> hashes,
+    ProcessScope? processes,
+  ) {
+    final process = processes?.start(node);
+    Future<TaskResult> execute() async {
+      try {
+        return await _execute(node, hashes, process);
+      } on Object catch (e) {
+        _line(node, console.red('could not run task: $e'), error: true);
+        return TaskResult(node, TaskStatus.failed);
+      } finally {
+        processes?.finished(node, process!);
+      }
+    }
+
+    final result = execute();
+    if (process != null) process.done = result.then<void>((_) {});
+    return result;
+  }
+
   Future<TaskResult> _execute(
     TaskNode node,
     Map<TaskNode, String> hashes,
+    TaskProcess? process,
   ) async {
     final String hash;
     try {
@@ -201,7 +293,7 @@ class Runner {
     final mode = options.outputLogs ?? def.outputLogs ?? OutputLogs.full;
     final announce = mode != OutputLogs.errorsOnly && mode != OutputLogs.none;
 
-    if (def.cache && !options.force) {
+    if (def.cache && options.readCache && !options.force) {
       final entry = cache.lookup(package, node.task, hash);
       if (entry != null) {
         try {
@@ -229,7 +321,7 @@ class Runner {
     }
 
     if (announce) {
-      final reason = !def.cache
+      final reason = !def.cache || !options.readCache
           ? 'cache bypass, executing'
           : options.force
           ? 'cache bypass, force executing'
@@ -242,11 +334,16 @@ class Runner {
     var exitCode = 0;
     String? failedCommand;
     for (final (i, command) in def.run.indexed) {
+      if (process?.stopped ?? false) break;
       final full = node.isEntry && i == def.run.length - 1
           ? [command, ...options.args.map(shellQuote)].join(' ')
           : command;
-      exitCode = await _spawn(node, full, hash, (line, isError) {
-        log.writeln(line);
+      exitCode = await _spawn(node, full, hash, process, (line, isError) {
+        if (!def.persistent ||
+            mode == OutputLogs.hashOnly ||
+            mode == OutputLogs.errorsOnly) {
+          log.writeln(line);
+        }
         if (live) _line(node, line, error: isError);
       });
       if (exitCode != 0) {
@@ -256,7 +353,10 @@ class Runner {
     }
     stopwatch.stop();
     hasher.invalidate(package);
-    cache.writeLog(package, node.task, log.toString());
+    if (process?.stopped ?? false) {
+      return TaskResult(node, TaskStatus.skipped);
+    }
+    if (!def.persistent) cache.writeLog(package, node.task, log.toString());
 
     if (exitCode != 0) {
       if (mode == OutputLogs.errorsOnly || mode == OutputLogs.hashOnly) {
@@ -306,6 +406,7 @@ class Runner {
     TaskNode node,
     String command,
     String hash,
+    TaskProcess? taskProcess,
     void Function(String line, bool isError) onLine,
   ) async {
     final environment = {
@@ -340,11 +441,16 @@ class Runner {
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
         .forEach((line) => onLine(line, isError));
-    await Future.wait([
-      pipe(process.stdout, false),
-      pipe(process.stderr, true),
-    ]);
-    return process.exitCode;
+    try {
+      await Future.wait([
+        if (taskProcess != null) taskProcess.attach(process),
+        pipe(process.stdout, false),
+        pipe(process.stderr, true),
+      ]);
+      return await process.exitCode;
+    } finally {
+      taskProcess?.detach();
+    }
   }
 
   void _line(TaskNode node, String line, {bool error = false}) {

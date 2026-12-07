@@ -49,9 +49,15 @@ class TaskGraph {
       if (def == null) return created[key] = null;
       final self = created[key] = TaskNode(package, task, def);
       void add(TaskNode? dependency) {
-        if (dependency != null && !self.dependencies.contains(dependency)) {
-          self.dependencies.add(dependency);
+        if (dependency == null || self.dependencies.contains(dependency)) {
+          return;
         }
+        if (dependency.def.persistent && !dependency.def.isNoop) {
+          throw ConfigException(
+            '${self.id} cannot depend on persistent task ${dependency.id}.',
+          );
+        }
+        self.dependencies.add(dependency);
       }
 
       for (final dep in def.dependsOn) {

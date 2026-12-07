@@ -1,8 +1,8 @@
 # turbodart
 
-A task runner for Dart [pub workspaces](https://dart.dev/tools/pub/workspaces), modeled on [Turborepo](https://turborepo.com): define scripts once, run them across packages in dependency order and in parallel, and skip any whose inputs haven't changed since they last succeeded.
+A task runner for Dart [pub workspaces](https://dart.dev/tools/pub/workspaces), modeled on [Turborepo](https://turborepo.com): define scripts once, run them across packages in dependency order and in parallel, and skip any whose inputs haven't changed since they last succeeded, or watch for changes and run them again.
 
-It's deliberately narrow: running scripts and caching their results. No remote cache, watch mode or code generation.
+It's deliberately narrow: running scripts and caching their results. No remote cache or code generation.
 
 ```console
 $ turbodart test
@@ -83,9 +83,14 @@ A task in the root's `tasks` applies to **every** package, including the root. E
 | `inputs` | `[$DEFAULT]` | Globs of files hashed, relative to the package. `$DEFAULT` is the default set below, `!glob` excludes, `$ROOT/glob` is relative to the workspace root. |
 | `outputs` | `[]` | Globs of files cached and restored on a hit. They're never inputs of their own task. |
 | `env` | `[]` | Environment variables whose values are hashed. |
-| `cache` | `true` | `false` always runs the task. |
+| `cache` | `true` | `false` always runs the task. Persistent tasks are never cached. |
 | `hashDependencies` | `true` | Hash the `pubspec.yaml`, `lib/**` and `hook/**` of the package's workspace dependencies, transitively. |
 | `outputLogs` | `full` | `full`, `new-only`, `hash-only`, `errors-only` or `none`. |
+| `concurrency` | `--concurrency` | A positive integer. For example, `concurrency: 1` runs instances of this task one at a time across packages. |
+| `persistent` | `false` | The task is long-running, like a dev server. Nothing can depend on it, and it doesn't count against concurrency limits. |
+| `interruptible` | `false` | `watch` restarts the persistent task when files it depends on change. |
+
+Tasks with a `concurrency` setting have their own limit by task name, independent of the shared `--concurrency` limit. If packages set different limits for the same task, the runner respects the lowest limit among the instances that would run together.
 
 The root's `turbodart` section also takes:
 
@@ -94,6 +99,7 @@ The root's `turbodart` section also takes:
 | `globalInputs` | `[pubspec.lock, analysis_options.yaml]` | Workspace-root files hashed for every task. |
 | `globalEnv` | `[]` | Environment variables hashed for every task. |
 | `cacheEntries` | `5` | Results kept per package and task, least recently used dropped first. |
+| `futureFlags` | `{}` | `watchUsingTaskInputs: true` makes `watch` rerun by task `inputs` instead of by package. |
 
 Commands run in `sh` on Linux and macOS and `cmd` on Windows, so stick to what works in both (`dart …`, `flutter …`, `echo`, `&&`), or put anything more in a Dart script under `tool/`. They get `TURBODART_PACKAGE`, `TURBODART_TASK`, `TURBODART_HASH` and `TURBODART_ROOT` in their environment.
 
@@ -106,6 +112,7 @@ turbodart test --filter app...         # app and its dependencies
 turbodart run api#build                # one package's task
 turbodart test -- --name parser        # arguments for the tasks asked for
 turbodart test --dry-run [--json]      # what would run, and what's cached
+turbodart watch test                   # run, then rerun on changes
 turbodart ls                           # packages and their tasks
 turbodart clean                        # delete every .turbodart
 ```
@@ -115,13 +122,26 @@ turbodart clean                        # delete every .turbodart
 | `-F`, `--filter` | Select packages; repeatable, see below. |
 | `--force` | Run tasks even when cached; results are still saved. |
 | `--no-cache` | Don't save results. |
-| `--concurrency` | Tasks at once: a number (default 10) or a percentage of CPUs. |
+| `--concurrency` | Tasks without an override that can run at once, as a number (default 10) or a percentage of CPUs. |
 | `--continue` | After a failure, keep running tasks that don't depend on it. |
 | `--output-logs` | Override every task's `outputLogs`. |
 | `--log-prefix` | `prefix` (default) or `none`. |
 | `--cwd` | Run as if in another directory (before the command). |
 
 Arguments after `--` are appended to the last command of the tasks named on the command line, not their dependencies, and are part of their hash.
+
+### Watch mode
+
+`turbodart watch <task>...` runs the tasks, then runs them again as files change, like [`turbo watch`](https://turborepo.com/docs/reference/watch), until Ctrl+C. Without tasks, it lists them.
+
+- A change in a package reruns its tasks and those of the packages depending on it, in dependency order. With `watchUsingTaskInputs`, only tasks whose inputs changed rerun, plus the tasks depending on them.
+- Tasks still running when their files change are stopped and started again.
+- Persistent tasks keep running; only `interruptible` ones restart. A persistent task that has exited starts again on the next change that affects it.
+- Changing a `globalInputs` file reruns everything. Changing a `pubspec.yaml` reloads the workspace, restarting every task.
+- Files ignored by git and declared `outputs` don't count as changes (with `watchUsingTaskInputs`, an ignored file named by `inputs` does). A task that writes anything else new on each run will rerun forever.
+- Nothing is read from or saved to the cache without `--experimental-write-cache`.
+
+It takes `--filter` (without git ranges), `--concurrency`, `--continue`, `--output-logs`, `--log-prefix` and arguments after `--`. A task named `watch` needs `turbodart run watch`.
 
 ### Filters
 
